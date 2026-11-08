@@ -35,6 +35,7 @@ The CLI prints JSON to stdout. Exit code is 0 on success and 1 on error, with `{
 | `whoami`, `list_channels` | bot / channel info |
 | `list_unread`, `mark_read`, `get_messages` | read (`content_readable` resolves mentions/emoji/timestamps; replies carry `reply_to`) |
 | `send_message`, `reply_message` | write; over 2000 chars is split automatically (code blocks kept) |
+| `delete_message` | delete a message (own messages always; others' need Manage Messages) |
 | `add_reaction`, `send_typing` | react / show "typing…" |
 | `fetch_attachment`, `get_emoji`, `get_avatar` | download to `./data/media/` and return the local path (MCP also returns the image inline) |
 | `wake_pending`, `wake_ack` | consume events spooled by `listen` |

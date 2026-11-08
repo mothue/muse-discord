@@ -119,7 +119,7 @@ export class FakeDiscord {
       return new Response(png, { headers: { "content-type": "image/png" } });
     }
     const path = url.pathname.replace(/^\/api\/v10/, "");
-    const body = req.method === "GET" || req.method === "PUT" ? undefined : await req.json().catch(() => undefined);
+    const body = req.method === "GET" || req.method === "PUT" || req.method === "DELETE" ? undefined : await req.json().catch(() => undefined);
     this.requests.push({ method: req.method, path: path + url.search, body });
 
     if (req.headers.get("authorization") !== `Bot ${GOOD_TOKEN}`) {
@@ -158,6 +158,14 @@ export class FakeDiscord {
     }
     if ((m = path.match(/^\/channels\/(\d+)\/typing$/)) && req.method === "POST") {
       this.typing.push(m[1]!);
+      return new Response(null, { status: 204 });
+    }
+    if ((m = path.match(/^\/channels\/(\d+)\/messages\/(\d+)$/)) && req.method === "DELETE") {
+      const list = this.messages.get(m[1]!);
+      const idx = list?.findIndex((x) => x.id === m![2]) ?? -1;
+      if (idx < 0) return this.json({ message: "Unknown Message", code: 10008 }, 404);
+      if (list![idx]!.author.id !== BOT.id) return this.json({ message: "Missing Permissions", code: 50013 }, 403);
+      list!.splice(idx, 1);
       return new Response(null, { status: 204 });
     }
     if ((m = path.match(/^\/channels\/(\d+)\/messages\/(\d+)$/)) && req.method === "GET") {

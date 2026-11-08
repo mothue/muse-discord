@@ -258,6 +258,9 @@ export class DiscordClient {
   createMessage(channelId: string, payload: unknown) {
     return this.request<DMessage>("POST", `/channels/${channelId}/messages`, payload);
   }
+  deleteMessage(channelId: string, messageId: string) {
+    return this.request<void>("DELETE", `/channels/${channelId}/messages/${messageId}`);
+  }
   addReaction(channelId: string, messageId: string, emoji: string) {
     return this.request<void>(
       "PUT",

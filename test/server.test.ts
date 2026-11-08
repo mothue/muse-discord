@@ -63,7 +63,7 @@ describe("startup and tool list", () => {
     const { tools } = await c.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(
       [
-        "add_reaction", "fetch_attachment", "get_avatar", "get_emoji", "get_messages", "list_channels", "list_unread",
+        "add_reaction", "delete_message", "fetch_attachment", "get_avatar", "get_emoji", "get_messages", "list_channels", "list_unread",
         "mark_read", "reply_message", "send_message", "send_typing", "wake_ack", "wake_pending", "whoami",
       ].sort(),
     );
@@ -306,6 +306,20 @@ describe("sending", () => {
       expect((await call(c, "add_reaction", { channel_id: IDS.times, message_id: target.id, emoji })).data).toEqual({ ok: true });
     }
     expect(fake.reactions.map((r) => r.emoji)).toEqual(["👍", "party:123", "dance:456"]);
+  });
+
+  test("delete_message removes own messages; others' are FORBIDDEN without Manage Messages", async () => {
+    const c = await connect();
+    const sent = (await call(c, "send_message", { channel_id: IDS.times, content: "oops" })).data;
+    expect((await call(c, "delete_message", { channel_id: IDS.times, message_id: sent.message_id })).data).toEqual({ ok: true });
+    expect(fake.messages.get(IDS.times)!.some((x) => x.id === sent.message_id)).toBe(false);
+
+    const human = fake.post(IDS.times, HUMAN, "keep me");
+    const r = await call(c, "delete_message", { channel_id: IDS.times, message_id: human.id });
+    expect(r.isError).toBe(true);
+    expect(r.data.error.code).toBe("FORBIDDEN");
+    const gone = await call(c, "delete_message", { channel_id: IDS.times, message_id: sent.message_id });
+    expect(gone.data.error.code).toBe("NOT_FOUND");
   });
 
   test("rejects content that would split into more than 10 messages", async () => {

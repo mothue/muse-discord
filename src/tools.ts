@@ -508,6 +508,16 @@ export function createTools({ db, discord, defaultGuildId }: Context): Record<st
       },
     },
 
+    delete_message: {
+      description:
+        "Delete a message. The bot can always delete its own messages; deleting others' needs the Manage Messages permission.",
+      inputSchema: { channel_id: snowflake, message_id: snowflake },
+      handler: async (a: { channel_id: string; message_id: string }) => {
+        await discord.deleteMessage(a.channel_id, a.message_id);
+        return { ok: true };
+      },
+    },
+
     send_typing: {
       description: 'Show "typing…" in a channel for about 10 seconds (or until the bot sends a message).',
       inputSchema: { channel_id: snowflake },
