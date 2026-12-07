@@ -15,6 +15,8 @@ const ALL_PERMISSIONS = (1n << 64n) - 1n;
 
 export const ChannelTypeName: Record<number, string> = {
   0: "text",
+  1: "dm",
+  3: "group_dm",
   2: "voice",
   4: "category",
   5: "announcement",
@@ -26,7 +28,7 @@ export const ChannelTypeName: Record<number, string> = {
   16: "media",
 };
 /** Channel types that can hold messages */
-export const MESSAGEABLE_TYPES = new Set([0, 2, 5, 10, 11, 12, 13]);
+export const MESSAGEABLE_TYPES = new Set([0, 1, 2, 3, 5, 10, 11, 12, 13]);
 export const THREAD_TYPES = new Set([10, 11, 12]);
 
 export type ErrorCode =
@@ -99,12 +101,14 @@ export interface DGuild {
 }
 export interface DMember {
   roles: string[];
+  joined_at?: string;
   avatar?: string | null;
   nick?: string | null;
   user?: DUser;
 }
 export interface DMessage {
   id: string;
+  embeds?: unknown[];
   channel_id: string;
   author: DUser;
   content: string;
@@ -125,6 +129,36 @@ export interface DAttachment {
   url?: string;
   width?: number | null;
   height?: number | null;
+}
+
+export interface DEmoji {
+  id: string;
+  name: string;
+  animated?: boolean;
+  available?: boolean;
+  require_colons?: boolean;
+}
+
+export interface UploadFile {
+  filename: string;
+  data: Uint8Array<ArrayBuffer>;
+  contentType?: string;
+}
+
+/** Discord error code: a thread has already been created for this message (thread id == message id). */
+export const THREAD_ALREADY_CREATED = 160004;
+
+function withFiles(
+  payload: Record<string, unknown>,
+  files: UploadFile[],
+  place: (p: Record<string, unknown>, attachments: object[]) => object = (p, attachments) => ({ ...p, attachments }),
+): Record<string, unknown> | FormData {
+  if (files.length === 0) return payload;
+  const form = new FormData();
+  const attachments = files.map((f, i) => ({ id: i, filename: f.filename }));
+  form.append("payload_json", JSON.stringify(place(payload, attachments)));
+  files.forEach((f, i) => form.append(`files[${i}]`, new Blob([f.data], { type: f.contentType ?? "application/octet-stream" }), f.filename));
+  return form;
 }
 
 function sleep(ms: number) {
@@ -148,6 +182,7 @@ export class DiscordClient {
     return { route: `${method} ${route}`, major };
   }
 
+  /** body: JSON-serializable, or FormData (multipart upload; sent as is). */
   async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     if (!this.token) {
       throw new ToolError("MISSING_TOKEN", "DISCORD_BOT_TOKEN is not set");
@@ -171,9 +206,9 @@ export class DiscordClient {
           headers: {
             Authorization: `Bot ${this.token}`,
             "User-Agent": "DiscordBot (muse-discord, 0.1.0)",
-            ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+            ...(body !== undefined && !(body instanceof FormData) ? { "Content-Type": "application/json" } : {}),
           },
-          body: body !== undefined ? JSON.stringify(body) : undefined,
+          body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
         });
       } catch (e) {
         throw new ToolError("NETWORK_ERROR", `failed to reach Discord: ${(e as Error).message}`);
@@ -255,8 +290,48 @@ export class DiscordClient {
   typing(channelId: string) {
     return this.request<void>("POST", `/channels/${channelId}/typing`);
   }
-  createMessage(channelId: string, payload: unknown) {
-    return this.request<DMessage>("POST", `/channels/${channelId}/messages`, payload);
+  /** With files, sends multipart (payload_json + files[n]); attachments are referenced by index. */
+  createMessage(channelId: string, payload: Record<string, unknown>, files: UploadFile[] = []) {
+    return this.request<DMessage>("POST", `/channels/${channelId}/messages`, withFiles(payload, files));
+  }
+  editMessage(channelId: string, messageId: string, payload: unknown) {
+    return this.request<DMessage>("PATCH", `/channels/${channelId}/messages/${messageId}`, payload);
+  }
+  removeReaction(channelId: string, messageId: string, emoji: string, userId = "@me") {
+    return this.request<void>(
+      "DELETE",
+      `/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}/${userId}`,
+    );
+  }
+  pin(channelId: string, messageId: string) {
+    return this.request<void>("PUT", `/channels/${channelId}/messages/pins/${messageId}`);
+  }
+  unpin(channelId: string, messageId: string) {
+    return this.request<void>("DELETE", `/channels/${channelId}/messages/pins/${messageId}`);
+  }
+  setOwnNick(guildId: string, nick: string | null) {
+    return this.request<DMember>("PATCH", `/guilds/${guildId}/members/@me`, { nick });
+  }
+  /** Members whose username or nickname starts with query (needs the Server Members intent). */
+  searchMembers(guildId: string, query: string, limit = 10) {
+    return this.request<DMember[]>("GET", `/guilds/${guildId}/members/search?${new URLSearchParams({ query, limit: String(limit) })}`);
+  }
+  /** Open (or get) the DM channel with a user. */
+  openDM(userId: string) {
+    return this.request<DChannel>("POST", "/users/@me/channels", { recipient_id: userId });
+  }
+  guildEmojis(guildId: string) {
+    return this.request<DEmoji[]>("GET", `/guilds/${guildId}/emojis`);
+  }
+  startThreadFromMessage(channelId: string, messageId: string, payload: unknown) {
+    return this.request<DChannel>("POST", `/channels/${channelId}/messages/${messageId}/threads`, payload);
+  }
+  /** Thread without a starter message, or a forum/media post (payload.message; files attach to that message). */
+  startThread(channelId: string, payload: Record<string, unknown>, files: UploadFile[] = []) {
+    const body = files.length
+      ? withFiles(payload, files, (p, attachments) => ({ ...p, message: { ...(p.message as object), attachments } }))
+      : payload;
+    return this.request<DChannel & { message?: DMessage }>("POST", `/channels/${channelId}/threads`, body);
   }
   deleteMessage(channelId: string, messageId: string) {
     return this.request<void>("DELETE", `/channels/${channelId}/messages/${messageId}`);

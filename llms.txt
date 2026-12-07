@@ -1,0 +1,36 @@
+# muse-discord
+
+> One-shot Discord bot CLI for AI agents and cron jobs, with an optional MCP stdio mode. Each run prints one JSON document to stdout and exits. Per-channel read watermarks live in SQLite. `check` lists new messages, `ack` confirms them, and `send` posts a message.
+
+Runtime: Bun. Token: `DISCORD_BOT_TOKEN`. State: `--db <path>` or `MUSE_DISCORD_DB_PATH` (any path), else `./data/state.sqlite`.
+
+Key contracts:
+
+- `check [--channel ids] [--threads] [--peek] [--limit N] [--exit-nonzero-on-empty]` exits 0 when there are new messages, 3 when there is nothing new (only with the flag) and 1 on error (`{"error":{code,message}}`).
+- `check --peek` and then `ack --from <check output>` is the safe read flow: watermarks advance only after the work succeeds, and they never move backwards.
+- `send --channel|--thread-id|--user <id|name> [--text] [--file] [--embed JSON] [--reply-to]` prints `{message_id, channel_id}`. `--user` sends a DM to a guild member.
+- Other tools: edit_message, delete_message, add_reaction / remove_reaction, pin_message / unpin_message, create_thread (threads and forum posts), send_dm, find_members, list_emojis, set_nickname, fetch_attachment, get_messages.
+- Uploads are limited to the working dir and `MUSE_DISCORD_UPLOAD_DIRS`. Presence/status is not supported, because it needs a Gateway connection.
+- On the first check of a channel, only its latest message is recorded and no backlog is returned.
+
+## Docs
+
+- [README](README.md): setup, environment variables, all commands and tools, exit codes, cron usage, plugin install
+- [Skill](skills/muse-discord/SKILL.md): agent-facing instructions for check / ack / send
+- [check.sh](skills/muse-discord/scripts/check.sh): cron script that runs peek, then a handler, then ack
+
+## Source
+
+- [src/server.ts](src/server.ts): entry point that dispatches to the MCP server, the CLI tools, the one-shot commands and `listen`, and handles the global `--db` flag
+- [src/commands.ts](src/commands.ts): `check` / `poll`, `ack` and `send` (CLI only, with exit codes)
+- [src/tools.ts](src/tools.ts): tools shared by the MCP server and the CLI (list_unread, mark_read, get_messages, send_message, reply_message, add_reaction, fetch_attachment, …)
+- [src/discord.ts](src/discord.ts): Discord REST v10 client with rate-limit handling and permission calculation
+- [src/db.ts](src/db.ts): SQLite watermark store
+- [src/listen.ts](src/listen.ts): long-running Gateway listener that appends wake events to a JSONL spool
+
+## Optional
+
+- [Plugin manifest](.claude-plugin/plugin.json): Claude Code plugin metadata
+- [Marketplace](.claude-plugin/marketplace.json): single-plugin marketplace for `claude plugin marketplace add`
+- [Tests](test/commands.test.ts): end-to-end tests of the one-shot commands against a fake Discord
+- [Tests](test/extras.test.ts): uploads, embeds, edit, reactions, pins, threads, DMs, emoji, nickname

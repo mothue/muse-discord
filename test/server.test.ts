@@ -63,8 +63,9 @@ describe("startup and tool list", () => {
     const { tools } = await c.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(
       [
-        "add_reaction", "delete_message", "fetch_attachment", "get_avatar", "get_emoji", "get_messages", "list_channels", "list_unread",
-        "mark_read", "reply_message", "send_message", "send_typing", "wake_ack", "wake_pending", "whoami",
+        "add_reaction", "create_thread", "delete_message", "edit_message", "fetch_attachment", "find_members", "send_dm", "get_avatar", "get_emoji", "get_messages",
+        "list_channels", "list_emojis", "list_unread", "mark_read", "pin_message", "remove_reaction", "reply_message", "send_message",
+        "send_typing", "set_nickname", "unpin_message", "wake_ack", "wake_pending", "whoami",
       ].sort(),
     );
   });

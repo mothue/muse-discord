@@ -1,10 +1,15 @@
 {
   "name": "muse-discord",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "muse-discord": "./dist/muse-discord.js"
+  },
   "scripts": {
     "start": "BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 bun run src/server.ts",
+    "build": "bun build src/server.ts --target bun --minify-syntax --outfile dist/muse-discord.js && chmod +x dist/muse-discord.js",
+    "build:binary": "bun build src/server.ts --compile --outfile dist/muse-discord",
     "test": "BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 bun test",
     "typecheck": "tsc --noEmit"
   },

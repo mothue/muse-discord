@@ -3,3 +3,5 @@ node_modules/
 data/
 .test-data/
 .env
+dist/
+.test-data-cli/

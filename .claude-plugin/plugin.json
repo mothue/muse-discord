@@ -1,0 +1,7 @@
+{
+  "name": "muse-discord",
+  "description": "One-shot Discord CLI for agents and cron: check new messages against SQLite watermarks (peek / ack), send with files and embeds, DM members, threads, pins, reactions. Optional MCP stdio mode.",
+  "version": "0.2.0",
+  "license": "MIT",
+  "keywords": ["discord", "cli", "cron", "messaging", "watermark"]
+}

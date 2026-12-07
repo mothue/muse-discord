@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "muse-discord",
+  "description": "Marketplace for the muse-discord plugin",
+  "owner": { "name": "mothue" },
+  "plugins": [
+    {
+      "name": "muse-discord",
+      "description": "One-shot Discord CLI for agents and cron: check new messages (peek / ack), send and reply.",
+      "category": "productivity",
+      "source": "./"
+    }
+  ]
+}

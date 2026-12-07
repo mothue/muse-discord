@@ -3,6 +3,8 @@
 //   bun run start                  -> MCP server over stdio (stdout = JSON-RPC only)
 //   bun run start <tool> [args]    -> run one tool, print JSON to stdout, exit
 //   bun run start listen           -> stay on the Gateway, append triggers to a JSONL spool
+//   bun run start check|ack|send   -> one-shot commands for cron / scripts (see commands.ts)
+//   --db <path> (anywhere in argv) -> state DB at any path (also MUSE_DISCORD_DB_PATH)
 // Logs always go to stderr.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -10,9 +12,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { StateDB } from "./db.ts";
 import { DiscordClient, ToolError } from "./discord.ts";
-import { WithImages, createTools, type ToolDef } from "./tools.ts";
+import { WithImages, type ToolDef } from "./tools.ts";
 import { readFileSync } from "node:fs";
-import { resolveInsideCwd } from "./paths.ts";
+import { resolveAnyPath, resolveInsideCwd } from "./paths.ts";
+import { createCommands, type CommandDef } from "./commands.ts";
+import { createRuntime } from "./tools.ts";
 
 // Keep stdout clean: route console.log / info to stderr
 console.log = console.error;
@@ -21,9 +25,34 @@ console.info = console.error;
 const TOKEN = process.env.DISCORD_BOT_TOKEN?.trim() || undefined;
 const DEFAULT_GUILD_ID = process.env.DISCORD_MCP_DEFAULT_GUILD_ID?.trim() || "1513823779124416582";
 
-/** Side effects (the DB file) are confined to the working directory. */
-function resolveDbPath(): string {
+/**
+ * State DB path. An explicit --db / MUSE_DISCORD_DB_PATH may point anywhere (for scripts run from other directories);
+ * otherwise side effects stay confined to the working directory (DISCORD_MCP_DB, default ./data/state.sqlite).
+ */
+function resolveDbPath(flag: string | undefined): string {
+  const explicit = flag ?? (process.env.MUSE_DISCORD_DB_PATH?.trim() || undefined);
+  if (explicit) return resolveAnyPath(explicit);
   return resolveInsideCwd(process.env.DISCORD_MCP_DB?.trim() || "./data/state.sqlite", "DISCORD_MCP_DB");
+}
+
+/** Remove `--db <path>` / `--db=<path>` from argv (it is global, valid before or after the command). */
+function takeDbFlag(argv: string[]): { argv: string[]; db?: string } {
+  const rest: string[] = [];
+  let db: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--db") {
+      db = argv[++i];
+      if (!db) fail(new ToolError("INVALID_ARGUMENT", "missing value for --db"));
+    } else if (a.startsWith("--db=")) db = a.slice(5);
+    else rest.push(a);
+  }
+  return { argv: rest, db };
+}
+
+function fail(err: ToolError): never {
+  process.stdout.write(JSON.stringify(err.toJSON()) + "\n");
+  process.exit(1);
 }
 
 function toError(e: unknown): ToolError {
@@ -57,8 +86,16 @@ function unwrap(s: z.ZodType): z.ZodType {
   return s instanceof z.ZodOptional ? unwrap(s.unwrap() as z.ZodType) : s;
 }
 
+function jsonFlag(key: string, value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch (e) {
+    throw new ToolError("INVALID_ARGUMENT", `--${key.replaceAll("_", "-")}: invalid JSON (${(e as Error).message})`);
+  }
+}
+
 /** Parse `--key value` flags (or a single JSON object) using the tool's schema for types. */
-function parseCliArgs(tool: ToolDef, argv: string[]): Record<string, unknown> {
+function parseCliArgs(tool: { inputSchema: z.ZodRawShape }, argv: string[]): Record<string, unknown> {
   if (argv.length === 1 && argv[0]!.trim().startsWith("{")) return JSON.parse(argv[0]!);
   const out: Record<string, unknown> = {};
   for (let i = 0; i < argv.length; i++) {
@@ -82,24 +119,41 @@ function parseCliArgs(tool: ToolDef, argv: string[]): Record<string, unknown> {
       if (value === undefined) throw new ToolError("INVALID_ARGUMENT", `missing value for --${key}`);
     }
     if (base instanceof z.ZodNumber) out[key] = Number(value);
-    else if (base instanceof z.ZodArray) out[key] = [...((out[key] as string[]) ?? []), ...value.split(",").filter(Boolean)];
+    else if (base instanceof z.ZodArray) {
+      // Arrays of objects (e.g. embeds) take JSON (an object or an array); others are comma-separated
+      const items = unwrap(base.element as z.ZodType) instanceof z.ZodObject ? [jsonFlag(key, value)].flat() : value.split(",").filter(Boolean);
+      out[key] = [...((out[key] as unknown[]) ?? []), ...items];
+    } else if (base instanceof z.ZodObject) out[key] = jsonFlag(key, value);
     else out[key] = value;
   }
   return out;
 }
 
-function usage(tools: Record<string, ToolDef>): string {
-  const lines = ["Usage: bun run start <tool> [--option value ...] | [JSON]", "       bun run start            (MCP stdio server)", "       bun run start listen     (Gateway listener -> wake spool)", "", "Tools:"];
-  for (const [name, t] of Object.entries(tools)) {
-    const opts = Object.entries(t.inputSchema).map(([k, s]) => ((s as z.ZodType).isOptional() ? `[--${k}]` : `--${k}`));
-    lines.push(`  ${name} ${opts.join(" ")}`.trimEnd(), `      ${t.description}`);
-  }
+function usage(tools: Record<string, ToolDef>, commands: Record<string, CommandDef>): string {
+  const lines = [
+    "Usage: muse-discord [--db <path>] <command|tool> [--option value ...] | [JSON]",
+    "       muse-discord             (MCP stdio server)",
+    "       muse-discord listen      (Gateway listener -> wake spool)",
+  ];
+  const list = (title: string, defs: Record<string, { description: string; inputSchema: z.ZodRawShape }>) => {
+    lines.push("", title);
+    for (const [name, t] of Object.entries(defs)) {
+      const opts = Object.entries(t.inputSchema).map(([k, s]) => {
+        const flag = `--${k.replaceAll("_", "-")}`;
+        return (s as z.ZodType).isOptional() ? `[${flag}]` : flag;
+      });
+      lines.push(`  ${name} ${opts.join(" ")}`.trimEnd(), `      ${t.description}`);
+    }
+  };
+  list("Commands (CLI only):", Object.fromEntries(Object.entries(commands).filter(([n]) => n !== "poll")));
+  list("Tools (CLI and MCP):", tools);
   return lines.join("\n");
 }
 
 // ---- main ----
 
-const argv = process.argv.slice(2);
+const parsedArgv = takeDbFlag(process.argv.slice(2));
+const argv = parsedArgv.argv;
 
 // listen is CLI-only and must not open the SQLite DB (watermarks stay untouched)
 if (argv[0] === "listen") {
@@ -107,14 +161,34 @@ if (argv[0] === "listen") {
   await runListen();
 }
 
-const db = new StateDB(resolveDbPath());
-const tools = createTools({ db, discord: new DiscordClient(TOKEN), defaultGuildId: DEFAULT_GUILD_ID });
+const db = new StateDB(resolveDbPath(parsedArgv.db));
+const discord = new DiscordClient(TOKEN);
+const runtime = createRuntime({ db, discord, defaultGuildId: DEFAULT_GUILD_ID });
+const tools = runtime.tools;
+const commands = createCommands({ db, discord, defaultGuildId: DEFAULT_GUILD_ID, runtime });
 
 if (argv.length > 0) {
   const [name, ...rest] = argv;
   if (name === "help" || name === "--help" || name === "-h") {
-    process.stdout.write(usage(tools) + "\n");
+    process.stdout.write(usage(tools, commands) + "\n");
     process.exit(0);
+  }
+  const command = commands[name!];
+  if (command) {
+    let text: string;
+    let code: number;
+    try {
+      const parsed = z.object(command.inputSchema).strict().parse(parseCliArgs(command, rest));
+      const r = await command.run(parsed);
+      [text, code] = [JSON.stringify(r.data), r.exitCode];
+    } catch (e) {
+      const err = toError(e);
+      console.error(`[${name}] ${err.code}: ${err.message}`);
+      [text, code] = [JSON.stringify(err.toJSON()), 1];
+    }
+    db.close();
+    process.stdout.write(text + "\n");
+    process.exit(code);
   }
   const tool = tools[name!];
   let result: RunResult;

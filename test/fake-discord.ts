@@ -40,6 +40,17 @@ export class FakeDiscord {
   /** CDN requests (path + whether an Authorization header was sent) */
   cdnRequests: { path: string; auth: boolean }[] = [];
   typing: string[] = [];
+  /** Files received in multipart uploads */
+  uploads: { name: string; size: number; type: string }[] = [];
+  pins = new Set<string>();
+  dms: DChannel[] = [];
+  /** Users who refuse DMs (Discord 50007) */
+  noDms = new Set<string>();
+  nick: string | null = null;
+  emojis = [
+    { id: "800000000000000001", name: "party", animated: false, available: true },
+    { id: "800000000000000002", name: "dance", animated: true, available: true },
+  ];
 
   constructor() {
     const everyoneDeny = { id: GUILD_ID, type: 0 as const, allow: "0", deny: VIEW.toString() };
@@ -76,7 +87,13 @@ export class FakeDiscord {
   }
 
   allChannels() {
-    return [...this.channels, ...this.threads];
+    return [...this.channels, ...this.threads, ...this.dms];
+  }
+
+  /** Add a guild member (also resolvable via GET /users/{id}). */
+  addMember(user: DUser, nick: string | null = null) {
+    this.users.set(user.id, user);
+    this.members.set(user.id, { roles: [], nick });
   }
 
   post(channelId: string, author: DUser, content: string, id = this.nextId(), extra: Partial<DMessage> = {}): DMessage {
@@ -105,6 +122,11 @@ export class FakeDiscord {
     return th;
   }
 
+  /** Attachments for an uploaded message (payload attachments [{id, filename}]) */
+  private attachmentsFor(list?: { id: number; filename: string }[]) {
+    return (list ?? []).map((a) => ({ id: this.nextId(), filename: a.filename, url: `${this.cdn}/attachments/${a.filename}` }));
+  }
+
   private json(data: unknown, status = 200, headers: Record<string, string> = {}) {
     return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", ...headers } });
   }
@@ -119,7 +141,17 @@ export class FakeDiscord {
       return new Response(png, { headers: { "content-type": "image/png" } });
     }
     const path = url.pathname.replace(/^\/api\/v10/, "");
-    const body = req.method === "GET" || req.method === "PUT" || req.method === "DELETE" ? undefined : await req.json().catch(() => undefined);
+    let body: any;
+    if ((req.headers.get("content-type") ?? "").startsWith("multipart/form-data")) {
+      const form = await req.formData();
+      body = JSON.parse(String(form.get("payload_json")));
+      for (const [k, v] of form.entries()) {
+        const f = v as unknown;
+        if (k.startsWith("files[") && f instanceof File) this.uploads.push({ name: f.name, size: f.size, type: f.type });
+      }
+    } else if (req.method !== "GET" && req.method !== "PUT" && req.method !== "DELETE") {
+      body = await req.json().catch(() => undefined);
+    }
     this.requests.push({ method: req.method, path: path + url.search, body });
 
     if (req.headers.get("authorization") !== `Bot ${GOOD_TOKEN}`) {
@@ -148,6 +180,63 @@ export class FakeDiscord {
         ],
       });
     if (path === `/guilds/${GUILD_ID}/members/${BOT.id}`) return this.json({ roles: [BOT_ROLE] });
+    if (path === `/guilds/${GUILD_ID}/members/@me` && req.method === "PATCH") {
+      this.nick = body.nick;
+      return this.json({ roles: [BOT_ROLE], nick: this.nick, user: BOT });
+    }
+    if (path === `/guilds/${GUILD_ID}/emojis`) return this.json(this.emojis);
+    if (url.pathname.endsWith(`/guilds/${GUILD_ID}/members/search`)) {
+      const q = (url.searchParams.get("query") ?? "").toLowerCase();
+      const limit = Number(url.searchParams.get("limit") ?? "1");
+      const hits = [...this.members.entries()]
+        .map(([id, mem]) => ({ ...mem, user: this.users.get(id)! }))
+        .filter((m) => m.user && [m.user.username, m.nick].some((x) => x?.toLowerCase().startsWith(q)));
+      return this.json(hits.slice(0, limit));
+    }
+    if (path === "/users/@me/channels" && req.method === "POST") {
+      const uid = body.recipient_id as string;
+      let dm = this.dms.find((d) => (d as any).recipient === uid);
+      if (!dm) {
+        dm = { id: this.nextId(), type: 1, ...({ recipient: uid } as object) } as DChannel;
+        this.dms.push(dm);
+        this.messages.set(dm.id, []);
+      }
+      return this.json(dm);
+    }
+    if ((m = path.match(/^\/channels\/(\d+)\/messages\/pins\/(\d+)$/))) {
+      if (!this.messages.get(m[1]!)?.some((x) => x.id === m![2])) return this.json({ message: "Unknown Message", code: 10008 }, 404);
+      if (req.method === "PUT") this.pins.add(m[2]!);
+      else this.pins.delete(m[2]!);
+      return new Response(null, { status: 204 });
+    }
+    if ((m = path.match(/^\/channels\/(\d+)\/messages\/(\d+)\/reactions\/([^/]+)\/([^/]+)$/)) && req.method === "DELETE") {
+      const emoji = decodeURIComponent(m[3]!);
+      const idx = this.reactions.findIndex((r) => r.channel === m![1] && r.message === m![2] && r.emoji === emoji);
+      if (idx < 0) return this.json({ message: "Unknown Emoji", code: 10014 }, 404);
+      if (m[4] !== "@me") return this.json({ message: "Missing Permissions", code: 50013 }, 403);
+      this.reactions.splice(idx, 1);
+      return new Response(null, { status: 204 });
+    }
+    if ((m = path.match(/^\/channels\/(\d+)\/messages\/(\d+)\/threads$/)) && req.method === "POST") {
+      if (this.threads.some((t) => t.id === m![2])) return this.json({ message: "A thread has already been created for this message", code: 160004 }, 400);
+      const th: DChannel = { id: m[2]!, type: 11, name: body.name, guild_id: GUILD_ID, parent_id: m[1]! };
+      this.threads.push(th);
+      this.messages.set(th.id, []);
+      return this.json(th, 201);
+    }
+    if ((m = path.match(/^\/channels\/(\d+)\/threads$/)) && req.method === "POST") {
+      const parent = this.allChannels().find((c) => c.id === m![1]);
+      if (!parent) return this.json({ message: "Unknown Channel", code: 10003 }, 404);
+      const isForum = parent.type === 15 || parent.type === 16;
+      const th: DChannel = { id: this.nextId(), type: isForum ? 11 : body.type, name: body.name, guild_id: GUILD_ID, parent_id: parent.id };
+      this.threads.push(th);
+      this.messages.set(th.id, []);
+      if (isForum) {
+        const starter = this.post(th.id, BOT, body.message?.content ?? "", th.id, { embeds: body.message?.embeds ?? [], attachments: this.attachmentsFor(body.message?.attachments) });
+        return this.json({ ...th, message: starter }, 201);
+      }
+      return this.json(th, 201);
+    }
     if ((m = path.match(new RegExp(`^/guilds/${GUILD_ID}/members/(\\d+)$`)))) {
       const mem = this.members.get(m[1]!);
       return mem ? this.json(mem) : this.json({ message: "Unknown Member", code: 10007 }, 404);
@@ -168,6 +257,14 @@ export class FakeDiscord {
       list!.splice(idx, 1);
       return new Response(null, { status: 204 });
     }
+    if ((m = path.match(/^\/channels\/(\d+)\/messages\/(\d+)$/)) && req.method === "PATCH") {
+      const msg = this.messages.get(m[1]!)?.find((x) => x.id === m![2]);
+      if (!msg) return this.json({ message: "Unknown Message", code: 10008 }, 404);
+      if (msg.author.id !== BOT.id) return this.json({ message: "Cannot edit a message authored by another user", code: 50005 }, 403);
+      if (body.content !== undefined) msg.content = body.content;
+      if (body.embeds !== undefined) msg.embeds = body.embeds;
+      return this.json({ ...msg, edited_timestamp: new Date().toISOString() });
+    }
     if ((m = path.match(/^\/channels\/(\d+)\/messages\/(\d+)$/)) && req.method === "GET") {
       const msg = this.messages.get(m[1]!)?.find((x) => x.id === m![2]);
       return msg ? this.json(msg) : this.json({ message: "Unknown Message", code: 10008 }, 404);
@@ -187,13 +284,15 @@ export class FakeDiscord {
       if (!list) return this.json({ message: "Unknown Channel", code: 10003 }, 404);
 
       if (req.method === "POST") {
-        const extra: Partial<DMessage> = {};
+        const dm = this.dms.find((d) => d.id === cid) as any;
+        if (dm && this.noDms.has(dm.recipient)) return this.json({ message: "Cannot send messages to this user", code: 50007 }, 403);
+        const extra: Partial<DMessage> = { embeds: body.embeds ?? [], attachments: this.attachmentsFor(body.attachments) };
         if (body.message_reference) {
           extra.type = 19;
           extra.message_reference = body.message_reference;
           extra.referenced_message = list.find((x) => x.id === body.message_reference.message_id) ?? null;
         }
-        return this.json(this.post(cid, BOT, body.content, this.nextId(), extra));
+        return this.json(this.post(cid, BOT, body.content ?? "", this.nextId(), extra));
       }
 
       const limit = Number(url.searchParams.get("limit") ?? "50");

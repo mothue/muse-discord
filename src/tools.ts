@@ -9,12 +9,14 @@ import {
   DiscordClient,
   MESSAGEABLE_TYPES,
   Permissions,
+  THREAD_ALREADY_CREATED,
   ToolError,
   basePermissions,
   channelPermissions,
   maxId,
   snowflakeFromTime,
   type DChannel,
+  type DMember,
   type DMessage,
   type DUser,
 } from "./discord.ts";
@@ -30,11 +32,14 @@ import {
   twemojiCode,
   type Downloaded,
 } from "./media.ts";
-import { resolveInsideCwd } from "./paths.ts";
+import { resolveInsideCwd, resolveUploadPath } from "./paths.ts";
+import type { UploadFile } from "./discord.ts";
 
 const MAX_UNREAD_PAGES = 10; // count at most 1000 unread messages per channel
 const REPLY_EXCERPT_CHARS = 200;
 const MAX_SPLIT_CHUNKS = 10;
+const MAX_FILES = 10;
+const MAX_EMBEDS = 10;
 
 export interface ToolDef {
   description: string;
@@ -57,6 +62,57 @@ export interface Context {
 }
 
 const snowflake = z.string().regex(/^\d{1,20}$/, "must be a snowflake (string of digits)");
+const embedField = z.object({ name: z.string().min(1).max(256), value: z.string().min(1).max(1024), inline: z.boolean().optional() });
+const urlObj = z.object({ url: z.string().min(1).describe("http(s) URL, or attachment://<filename> for an uploaded file") });
+/** Discord embed (known fields validated; other fields are passed through). */
+export const embedSchema = z.looseObject({
+  title: z.string().max(256).optional(),
+  description: z.string().max(4096).optional(),
+  url: z.string().url().optional(),
+  color: z
+    .union([z.number().int().min(0).max(0xffffff), z.string().regex(/^#?[0-9a-fA-F]{6}$/)])
+    .optional()
+    .describe("0xRRGGBB number or \"#RRGGBB\""),
+  timestamp: z.string().optional().describe("ISO 8601"),
+  footer: z.object({ text: z.string().min(1).max(2048), icon_url: z.string().optional() }).optional(),
+  author: z.object({ name: z.string().min(1).max(256), url: z.string().optional(), icon_url: z.string().optional() }).optional(),
+  image: urlObj.optional(),
+  thumbnail: urlObj.optional(),
+  fields: z.array(embedField).max(25).optional(),
+});
+type Embed = z.infer<typeof embedSchema>;
+const embeds = z
+  .array(embedSchema)
+  .max(MAX_EMBEDS)
+  .optional()
+  .describe("Embeds (CLI: a JSON object or array, flag repeatable). Attached to the last message when content is split");
+const files = z
+  .array(z.string().min(1))
+  .max(MAX_FILES)
+  .optional()
+  .describe("Local file paths to upload (inside the working dir or MUSE_DISCORD_UPLOAD_DIRS). Reference in embeds as attachment://<name>");
+
+function normalizeEmbeds(list?: Embed[]) {
+  return list?.map((e) => (typeof e.color === "string" ? { ...e, color: parseInt(e.color.replace("#", ""), 16) } : e));
+}
+
+/** Read local files for upload (path guard in resolveUploadPath). */
+export async function loadUploads(paths?: string[]): Promise<UploadFile[]> {
+  const out: UploadFile[] = [];
+  for (const raw of paths ?? []) {
+    let abs: string;
+    try {
+      abs = resolveUploadPath(raw);
+    } catch (e) {
+      const msg = (e as NodeJS.ErrnoException).code === "ENOENT" ? `file not found: ${raw}` : (e as Error).message;
+      throw new ToolError("INVALID_ARGUMENT", msg);
+    }
+    const f = Bun.file(abs);
+    out.push({ filename: abs.split("/").pop()!, data: new Uint8Array(await f.arrayBuffer()), contentType: f.type || undefined });
+  }
+  return out;
+}
+
 const content = z
   .string()
   .min(1)
@@ -68,7 +124,7 @@ const mentionIds = z
   .optional()
   .describe("If set, only these users get pinged. If omitted, user mentions in the content work as usual");
 
-const byIdAsc = (a: { id: string }, b: { id: string }) => {
+export const byIdAsc = (a: { id: string }, b: { id: string }) => {
   const x = BigInt(a.id);
   const y = BigInt(b.id);
   return x < y ? -1 : x > y ? 1 : 0;
@@ -101,7 +157,7 @@ function truncate(s: string, n: number): string {
   return chars.length > n ? chars.slice(0, n).join("") + "…" : s;
 }
 
-function formatMessage(m: DMessage, botId: string, names: Names) {
+export function formatMessage(m: DMessage, botId: string, names: Names) {
   const local: Names = { ...names, users: new Map(names.users) };
   for (const u of m.mentions) local.users.set(u.id, displayName(u));
   const readable = readableContent(m.content, local);
@@ -155,7 +211,14 @@ function inlineImages(files: (Downloaded & { content_type: string })[]) {
     .map((f) => ({ path: f.path, mimeType: f.content_type }));
 }
 
-export function createTools({ db, discord, defaultGuildId }: Context): Record<string, ToolDef> {
+export function createTools(ctx: Context): Record<string, ToolDef> {
+  return createRuntime(ctx).tools;
+}
+
+export type Runtime = ReturnType<typeof createRuntime>;
+
+/** Tools plus the internals the one-shot commands (check / ack / send) reuse. */
+export function createRuntime({ db, discord, defaultGuildId }: Context) {
   let cachedMe: DUser | null = null;
   async function me(): Promise<DUser> {
     if (cachedMe) return cachedMe;
@@ -231,19 +294,52 @@ export function createTools({ db, discord, defaultGuildId }: Context): Record<st
     return { visible, excluded, names };
   }
 
-  /** Send content, splitting over 2000 chars. The first chunk carries `reference` (for replies). */
-  async function sendChunks(channelId: string, text: string, mentions: object, reference?: object) {
-    const chunks = splitMessage(text);
+  /** All messages after `after`, oldest first (at most MAX_UNREAD_PAGES pages; capped=true if more remain). */
+  async function fetchAfter(channelId: string, after: string): Promise<{ messages: DMessage[]; capped: boolean }> {
+    const messages: DMessage[] = [];
+    let cursor = after;
+    for (let page = 0; page < MAX_UNREAD_PAGES; page++) {
+      const batch = (await discord.messages(channelId, { after: cursor, limit: 100 })).sort(byIdAsc);
+      messages.push(...batch);
+      if (batch.length < 100) return { messages, capped: false };
+      cursor = batch[batch.length - 1]!.id;
+    }
+    return { messages, capped: true };
+  }
+
+  /**
+   * Send content, splitting over 2000 chars. The first chunk carries `reference` (for replies);
+   * embeds and files go on the last one (so they follow the text).
+   */
+  async function sendChunks(
+    channelId: string,
+    text: string | undefined,
+    mentions: object,
+    reference?: object,
+    extra: { embeds?: Embed[]; files?: string[] } = {},
+  ) {
+    const uploads = await loadUploads(extra.files);
+    const embedList = normalizeEmbeds(extra.embeds) ?? [];
+    if (!text && uploads.length === 0 && embedList.length === 0) {
+      throw new ToolError("INVALID_ARGUMENT", "give at least one of content, embeds, files");
+    }
+    const chunks: (string | undefined)[] = text ? splitMessage(text) : [undefined];
     if (chunks.length > MAX_SPLIT_CHUNKS) throw new ToolError("INVALID_ARGUMENT", `content splits into too many messages (${chunks.length})`);
     const sentMsgs: DMessage[] = [];
     for (const [i, chunk] of chunks.entries()) {
+      const last = i === chunks.length - 1;
       try {
         sentMsgs.push(
-          await discord.createMessage(channelId, {
-            content: chunk,
-            allowed_mentions: mentions,
-            ...(i === 0 && reference ? { message_reference: reference } : {}),
-          }),
+          await discord.createMessage(
+            channelId,
+            {
+              ...(chunk !== undefined ? { content: chunk } : {}),
+              allowed_mentions: mentions,
+              ...(i === 0 && reference ? { message_reference: reference } : {}),
+              ...(last && embedList.length ? { embeds: embedList } : {}),
+            },
+            last ? uploads : [],
+          ),
         );
       } catch (e) {
         if (sentMsgs.length > 0 && e instanceof ToolError) {
@@ -258,7 +354,52 @@ export function createTools({ db, discord, defaultGuildId }: Context): Record<st
       channel_id: first.channel_id,
       timestamp: new Date(first.timestamp).toISOString(),
       message_ids: sentMsgs.map((m) => m.id),
+      ...(uploads.length ? { attachments: sentMsgs.at(-1)!.attachments.map((x) => ({ id: x.id, filename: x.filename, url: x.url ?? null })) } : {}),
     };
+  }
+
+  const memberInfo = (m: DMember) => ({
+    user_id: m.user!.id,
+    username: m.user!.username,
+    display_name: m.nick || displayName(m.user!),
+    nick: m.nick ?? null,
+    is_bot: !!m.user!.bot,
+  });
+
+  /**
+   * Resolve a guild member by user id or by name (username / display name / nickname, case-insensitive).
+   * Only members of the guild qualify, so DMs can't be sent to arbitrary users.
+   */
+  async function resolveMember(guildId: string, user: string): Promise<ReturnType<typeof memberInfo>> {
+    if (/^\d{15,20}$/.test(user)) {
+      const m = await discord.member(guildId, user).catch((e) => {
+        if (e instanceof ToolError && e.code === "NOT_FOUND") throw new ToolError("NOT_FOUND", `user ${user} is not a member of guild ${guildId}`, 404);
+        throw e;
+      });
+      return memberInfo({ ...m, user: m.user ?? (await discord.user(user)) });
+    }
+    const q = user.replace(/^@/, "").trim();
+    const found = (await discord.searchMembers(guildId, q, 25)).filter((m) => m.user && !m.user.bot).map(memberInfo);
+    const lower = q.toLowerCase();
+    const exact = found.filter((m) => [m.username, m.display_name, m.nick].some((x) => x?.toLowerCase() === lower));
+    const pick = exact.length === 1 ? exact : exact.length === 0 && found.length === 1 ? found : null;
+    if (pick) return pick[0]!;
+    if (found.length === 0) throw new ToolError("NOT_FOUND", `no member matches "${q}"`, 404);
+    const list = (exact.length ? exact : found).slice(0, 10).map((m) => `${m.display_name} (@${m.username}, ${m.user_id})`);
+    throw new ToolError("INVALID_ARGUMENT", `"${q}" matches several members; pass a user id: ${list.join("; ")}`);
+  }
+
+  /** DM a guild member (resolved by id or name). */
+  async function sendDm(guildId: string, user: string, text: string | undefined, extra: { embeds?: Embed[]; files?: string[] } = {}) {
+    const member = await resolveMember(guildId, user);
+    if (member.is_bot) throw new ToolError("INVALID_ARGUMENT", "cannot DM a bot");
+    const dm = await discord.openDM(member.user_id);
+    const sent = await sendChunks(dm.id, text, { parse: ["users"] }, undefined, extra).catch((e) => {
+      // 50007: the user has DMs from server members turned off (or blocked the bot)
+      if (e instanceof ToolError && e.discordCode === 50007) e.message = `cannot send a DM to ${member.display_name}: they do not accept DMs from this bot`;
+      throw e;
+    });
+    return { ...sent, user_id: member.user_id, user_name: member.display_name };
   }
 
   // ---- wake spool (written by `listen`) ----
@@ -303,7 +444,7 @@ export function createTools({ db, discord, defaultGuildId }: Context): Record<st
     return out;
   };
 
-  return {
+  const tools: Record<string, ToolDef> = {
     whoami: {
       description: "Return the bot's own user id and username (token check).",
       inputSchema: {},
@@ -385,21 +526,12 @@ export function createTools({ db, discord, defaultGuildId }: Context): Record<st
           // Skip the API call when nothing is newer than the watermark
           if (!ch.last_message_id || BigInt(ch.last_message_id) <= BigInt(watermark)) continue;
 
-          const collected: DMessage[] = [];
-          let cursor = watermark;
-          let capped = false;
+          let collected: DMessage[];
+          let capped: boolean;
           try {
-            for (let page = 0; ; page++) {
-              if (page >= MAX_UNREAD_PAGES) {
-                capped = true;
-                break;
-              }
-              const batch = (await discord.messages(ch.id, { after: cursor, limit: 100 })).sort(byIdAsc);
-              if (batch.length === 0) break;
-              for (const m of batch) if (includeOwn || m.author.id !== bot.id) collected.push(m);
-              cursor = batch[batch.length - 1]!.id;
-              if (batch.length < 100) break;
-            }
+            const r = await fetchAfter(ch.id, watermark);
+            collected = r.messages.filter((m) => includeOwn || m.author.id !== bot.id);
+            capped = r.capped;
           } catch (e) {
             if (e instanceof ToolError && (e.code === "FORBIDDEN" || e.code === "NOT_FOUND")) {
               skipped.push({ channel_id: ch.id, channel_name: name, reason: e.code === "FORBIDDEN" ? "forbidden" : "not_found" });
@@ -465,10 +597,11 @@ export function createTools({ db, discord, defaultGuildId }: Context): Record<st
 
     send_message: {
       description:
-        "Post a message to a channel. Over 2000 chars is split into several messages. @everyone/@here/role mentions are always disabled.",
-      inputSchema: { channel_id: snowflake, content, allowed_mentions_user_ids: mentionIds },
-      handler: async (a: { channel_id: string; content: string; allowed_mentions_user_ids?: string[] }) =>
-        sendChunks(a.channel_id, a.content, allowedMentions(a.allowed_mentions_user_ids)),
+        "Post a message to a channel (threads are channels too), with optional embeds and file uploads. " +
+        "Over 2000 chars is split into several messages. @everyone/@here/role mentions are always disabled.",
+      inputSchema: { channel_id: snowflake, content: content.optional(), embeds, files, allowed_mentions_user_ids: mentionIds },
+      handler: async (a: { channel_id: string; content?: string; embeds?: Embed[]; files?: string[]; allowed_mentions_user_ids?: string[] }) =>
+        sendChunks(a.channel_id, a.content, allowedMentions(a.allowed_mentions_user_ids), undefined, a),
     },
 
     reply_message: {
@@ -478,14 +611,18 @@ export function createTools({ db, discord, defaultGuildId }: Context): Record<st
       inputSchema: {
         channel_id: snowflake,
         message_id: snowflake.describe("Message to reply to"),
-        content,
+        content: content.optional(),
+        embeds,
+        files,
         mention_author: z.boolean().optional(),
         allowed_mentions_user_ids: mentionIds,
       },
       handler: async (a: {
         channel_id: string;
         message_id: string;
-        content: string;
+        content?: string;
+        embeds?: Embed[];
+        files?: string[];
         mention_author?: boolean;
         allowed_mentions_user_ids?: string[];
       }) =>
@@ -494,7 +631,28 @@ export function createTools({ db, discord, defaultGuildId }: Context): Record<st
           a.content,
           { ...allowedMentions(a.allowed_mentions_user_ids), replied_user: a.mention_author ?? false },
           { message_id: a.message_id, channel_id: a.channel_id, fail_if_not_exists: true },
+          a,
         ),
+    },
+
+    edit_message: {
+      description:
+        "Edit a message the bot sent. content max 2000 chars (no splitting). embeds replaces all embeds ([] removes them).",
+      inputSchema: {
+        channel_id: snowflake,
+        message_id: snowflake,
+        content: z.string().max(2000).optional().describe('New content ("" clears it if the message keeps an embed/file)'),
+        embeds,
+      },
+      handler: async (a: { channel_id: string; message_id: string; content?: string; embeds?: Embed[] }) => {
+        if (a.content === undefined && a.embeds === undefined) throw new ToolError("INVALID_ARGUMENT", "give content and/or embeds");
+        const m = await discord.editMessage(a.channel_id, a.message_id, {
+          ...(a.content !== undefined ? { content: a.content } : {}),
+          ...(a.embeds !== undefined ? { embeds: normalizeEmbeds(a.embeds) } : {}),
+          allowed_mentions: { parse: ["users"] },
+        });
+        return { message_id: m.id, channel_id: m.channel_id, edited_timestamp: (m as { edited_timestamp?: string }).edited_timestamp ?? null };
+      },
     },
 
     add_reaction: {
@@ -505,6 +663,172 @@ export function createTools({ db, discord, defaultGuildId }: Context): Record<st
         const emoji = a.emoji.trim().replace(/^<a?:([^:>]+):(\d+)>$/, "$1:$2");
         await discord.addReaction(a.channel_id, a.message_id, emoji);
         return { ok: true };
+      },
+    },
+
+    remove_reaction: {
+      description:
+        "Remove a reaction. Without user_id removes the bot's own; with user_id removes that user's (needs Manage Messages).",
+      inputSchema: { channel_id: snowflake, message_id: snowflake, emoji: z.string().min(1), user_id: snowflake.optional() },
+      handler: async (a: { channel_id: string; message_id: string; emoji: string; user_id?: string }) => {
+        const emoji = a.emoji.trim().replace(/^<a?:([^:>]+):(\d+)>$/, "$1:$2");
+        await discord.removeReaction(a.channel_id, a.message_id, emoji, a.user_id);
+        return { ok: true };
+      },
+    },
+
+    pin_message: {
+      description: "Pin a message (needs the Pin Messages / Manage Messages permission).",
+      inputSchema: { channel_id: snowflake, message_id: snowflake },
+      handler: async (a: { channel_id: string; message_id: string }) => {
+        await discord.pin(a.channel_id, a.message_id);
+        return { ok: true };
+      },
+    },
+
+    unpin_message: {
+      description: "Unpin a message.",
+      inputSchema: { channel_id: snowflake, message_id: snowflake },
+      handler: async (a: { channel_id: string; message_id: string }) => {
+        await discord.unpin(a.channel_id, a.message_id);
+        return { ok: true };
+      },
+    },
+
+    create_thread: {
+      description:
+        "Create a thread. With message_id: a thread on that message. In a forum/media channel: a new post (content and/or files required). " +
+        "Otherwise a thread without a starter message (private=true for a private thread); content, if given, is posted as its first message.",
+      inputSchema: {
+        channel_id: snowflake.describe("Parent text / announcement / forum / media channel"),
+        name: z.string().min(1).max(100),
+        message_id: snowflake.optional().describe("Start the thread from this message"),
+        content: content.optional(),
+        embeds,
+        files,
+        private: z.boolean().optional().describe("Private thread (text channels only, no message_id)"),
+        auto_archive_minutes: z
+          .number()
+          .int()
+          .refine((v) => [60, 1440, 4320, 10080].includes(v), "must be 60, 1440, 4320 or 10080")
+          .optional(),
+        applied_tags: z.array(snowflake).max(5).optional().describe("Forum tag ids"),
+      },
+      handler: async (a: {
+        channel_id: string;
+        name: string;
+        message_id?: string;
+        content?: string;
+        embeds?: Embed[];
+        files?: string[];
+        private?: boolean;
+        auto_archive_minutes?: number;
+        applied_tags?: string[];
+      }) => {
+        const base = { name: a.name, ...(a.auto_archive_minutes ? { auto_archive_duration: a.auto_archive_minutes } : {}) };
+        const hasBody = !!(a.content || a.embeds?.length || a.files?.length);
+        let thread: DChannel;
+        let first: { message_id: string; message_ids: string[] } | null = null;
+        let existed = false;
+        if (a.message_id) {
+          try {
+            thread = await discord.startThreadFromMessage(a.channel_id, a.message_id, base);
+          } catch (e) {
+            // Already has a thread: reuse it (its id equals the starter message id)
+            if (!(e instanceof ToolError && e.discordCode === THREAD_ALREADY_CREATED)) throw e;
+            thread = await discord.channel(a.message_id);
+            existed = true;
+          }
+        } else {
+          const parent = await discord.channel(a.channel_id);
+          if (parent.type === 15 || parent.type === 16) {
+            if (!hasBody) throw new ToolError("INVALID_ARGUMENT", "a forum/media post needs content, embeds or files");
+            if (a.content && splitMessage(a.content).length > 1) throw new ToolError("INVALID_ARGUMENT", "forum post content must be ≤ 2000 chars");
+            const message = {
+              ...(a.content ? { content: a.content } : {}),
+              ...(a.embeds?.length ? { embeds: normalizeEmbeds(a.embeds) } : {}),
+              allowed_mentions: { parse: ["users"] },
+            };
+            const payload = { ...base, ...(a.applied_tags ? { applied_tags: a.applied_tags } : {}), message };
+            const r = await discord.startThread(a.channel_id, payload, await loadUploads(a.files));
+            thread = r;
+            first = { message_id: r.message?.id ?? r.id, message_ids: [r.message?.id ?? r.id] };
+          } else {
+            thread = await discord.startThread(a.channel_id, { ...base, type: a.private ? 12 : 11 });
+          }
+        }
+        if (!first && hasBody) {
+          const sent = await sendChunks(thread.id, a.content, { parse: ["users"] }, undefined, a);
+          first = { message_id: sent.message_id, message_ids: sent.message_ids };
+        }
+        return {
+          thread_id: thread.id,
+          parent_id: thread.parent_id ?? a.channel_id,
+          name: thread.name ?? a.name,
+          type: typeName(thread.type),
+          ...(existed ? { already_existed: true } : {}),
+          ...(first ? first : {}),
+        };
+      },
+    },
+
+    find_members: {
+      description:
+        "Search guild members by the start of their username or nickname (needs the Server Members intent). Bots are included, marked is_bot.",
+      inputSchema: {
+        query: z.string().min(1).max(100),
+        guild_id: snowflake.optional().describe("Defaults to the default guild"),
+        limit: z.number().int().min(1).max(100).optional().describe("Default 10"),
+      },
+      handler: async (a: { query: string; guild_id?: string; limit?: number }) => {
+        const gid = a.guild_id ?? defaultGuildId;
+        const found = await discord.searchMembers(gid, a.query.replace(/^@/, ""), a.limit ?? 10);
+        return { guild_id: gid, members: found.filter((m) => m.user).map(memberInfo) };
+      },
+    },
+
+    send_dm: {
+      description:
+        "Send a direct message to one member of the guild, chosen by user id or by name (username / display name / nickname). " +
+        "An ambiguous name is an error that lists the candidates. Returns the DM channel_id (check/get_messages work on it).",
+      inputSchema: {
+        user: z.string().min(1).describe("User id, or name (exact match preferred; @ optional)"),
+        content: content.optional(),
+        embeds,
+        files,
+        guild_id: snowflake.optional().describe("Guild the user must belong to. Defaults to the default guild"),
+      },
+      handler: async (a: { user: string; content?: string; embeds?: Embed[]; files?: string[]; guild_id?: string }) =>
+        sendDm(a.guild_id ?? defaultGuildId, a.user, a.content, a),
+    },
+
+    set_nickname: {
+      description: 'Change the bot\'s own nickname (display name) in a guild. "" resets it to the username.',
+      inputSchema: { nick: z.string().max(32), guild_id: snowflake.optional().describe("Defaults to the default guild") },
+      handler: async (a: { nick: string; guild_id?: string }) => {
+        const gid = a.guild_id ?? defaultGuildId;
+        const m = await discord.setOwnNick(gid, a.nick.trim() || null);
+        return { guild_id: gid, nick: m?.nick ?? null };
+      },
+    },
+
+    list_emojis: {
+      description: "List a guild's custom emoji. `usage` is the text to put in content; `reaction` is the form add_reaction takes.",
+      inputSchema: { guild_id: snowflake.optional().describe("Defaults to the default guild") },
+      handler: async ({ guild_id }: { guild_id?: string }) => {
+        const gid = guild_id ?? defaultGuildId;
+        const list = await discord.guildEmojis(gid);
+        return {
+          guild_id: gid,
+          emojis: list.map((e) => ({
+            id: e.id,
+            name: e.name,
+            animated: !!e.animated,
+            available: e.available ?? true,
+            usage: `<${e.animated ? "a" : ""}:${e.name}:${e.id}>`,
+            reaction: `${e.name}:${e.id}`,
+          })),
+        };
       },
     },
 
@@ -658,4 +982,6 @@ export function createTools({ db, discord, defaultGuildId }: Context): Record<st
       },
     },
   };
+
+  return { tools, me, resolveChannels, namesFor, fetchAfter, sendChunks, sendDm };
 }
